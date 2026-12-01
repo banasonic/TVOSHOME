@@ -1306,11 +1306,13 @@ class ScreenTranslator(private val svc: KeyService) {
         stCaptures++
         val g = OcrPrep.gray(frame, boxFor(frame))
         if (g == null) { onText(""); return }
+        // Subtitles are bright letters with a dark edge (mode 3) or, rarely, the opposite (mode 4). Only the letters are
+        // cut out, so the video behind them is never read; a box without a subtitle gives nothing and costs no OCR.
         var cand: Bitmap? = null
         var used = 0
-        for (k in 0..2) {
-            val m = (stickyMode + k) % 3
-            val b = OcrPrep.binarize(g, m)
+        val order = if (stickyMode == 4) intArrayOf(4, 3) else intArrayOf(3, 4)
+        for (m in order) {
+            val b = OcrPrep.outline(g, m == 4)
             if (b != null) { cand = b; used = m; break }
         }
         if (cand == null) {
@@ -1347,18 +1349,18 @@ class ScreenTranslator(private val svc: KeyService) {
             while (true) {
                 val job = ocrQueue.pollFirst() ?: break
                 val t0 = SystemClock.elapsedRealtime()
-                var best = readWith(job.bmp, false)
+                var best = readWith(job.bmp, true)
                 var usedMode = job.mode
-                if (best.isEmpty()) {
-                    for (k in 1..2) {
-                        val m = (job.mode + k) % 3
-                        val b = OcrPrep.binarize(job.g, m) ?: continue
+                if (best.isEmpty() && SystemClock.elapsedRealtime() - t0 < 1200L) {
+                    // one more try with the opposite kind of text (never more: a slow retry would delay the next sentence)
+                    val m = if (job.mode == 4) 3 else 4
+                    val b = OcrPrep.outline(job.g, m == 4)
+                    if (b != null) {
                         best = readWith(b, false)
                         b.recycle()
-                        if (best.isNotEmpty()) { usedMode = m; break }
+                        if (best.isNotEmpty()) usedMode = m
                     }
                 }
-                if (best.isEmpty()) best = readWith(job.bmp, true)
                 job.bmp.recycle()
                 val dt = SystemClock.elapsedRealtime() - t0
                 lastOcrMs = dt
@@ -1383,9 +1385,10 @@ class ScreenTranslator(private val svc: KeyService) {
     private var lastAltAt = 0L
 
     private fun readWith(bmp: Bitmap, allowAlt: Boolean): String {
-        val r = OcrEngine.recognize(ctx, OcrEngine.files(mru[0]), bmp) ?: return ""
+        val script = mru[0]
+        val r = OcrEngine.recognize(ctx, OcrEngine.files(script), bmp) ?: return ""
         val c = OcrPrep.clean(r.first)
-        if (r.second >= 55 && c.length >= 3) return c
+        if (r.second >= 55 && c.length >= 3 && OcrPrep.plausible(c, script)) return c
         if (!allowAlt) return ""
         // something that looks like text but was read badly = probably another script: try the others soon
         var letters = 0
@@ -1397,7 +1400,8 @@ class ScreenTranslator(private val svc: KeyService) {
             val p = mru[i]
             val a = OcrEngine.recognize(ctx, OcrEngine.files(p), bmp) ?: continue
             val ac = OcrPrep.clean(a.first)
-            if (a.second >= 55 && ac.length >= 3) {
+            // another script is accepted only when its words are really plausible (rubbish also gets a "confidence" of ~60)
+            if (a.second >= 65 && ac.length >= 3 && OcrPrep.plausible(ac, p)) {
                 mru.removeAt(i)
                 mru.add(0, p)
                 return ac
@@ -1500,7 +1504,12 @@ class ScreenTranslator(private val svc: KeyService) {
             val box = boxFor(f)
             sb.append(" | box=").append(rect[0]).append(",").append(rect[1]).append(",").append(rect[2]).append(",").append(rect[3]).append(" (only this area is read)")
             val bmps = ArrayList<Bitmap>()
-            for (mode in 0..2) { val b = OcrPrep.prepare(f, box, mode); if (b != null) bmps.add(b) }
+            val gg = OcrPrep.gray(f, box)
+            if (gg != null) {
+                OcrPrep.outline(gg, false)?.let { bmps.add(it) }
+                OcrPrep.outline(gg, true)?.let { bmps.add(it) }
+            }
+            if (bmps.isEmpty()) for (mode in 0..2) { val b = OcrPrep.prepare(f, box, mode); if (b != null) bmps.add(b) }
             if (bmps.isEmpty()) sb.append(" | no text-like pixels in the box")
             for (pf in mru.toList()) {
                 var bestConf = -1

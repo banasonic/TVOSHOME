@@ -6,6 +6,9 @@ import android.graphics.Rect
 import java.io.File
 import java.net.HttpURLConnection
 import java.net.URL
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * On-device OCR (Tesseract, small "fast" models downloaded once). Used only when the text is not
@@ -110,6 +113,10 @@ object OcrEngine {
                 null
             } else {
                 try { m("setPageSegMode", Integer.TYPE).invoke(t, 6) } catch (e: Throwable) { }
+                // the picture is already black text on white: skipping the extra "inverted" pass saves time, and symbols that
+                // never occur in subtitles are forbidden so noise is not turned into |, ~, [ ] ...
+                try { m("setVariable", String::class.java, String::class.java).invoke(t, "tessedit_do_invert", "0") } catch (e: Throwable) { }
+                try { m("setVariable", String::class.java, String::class.java).invoke(t, "tessedit_char_blacklist", "|~`@#^*_=<>{}[]\\") } catch (e: Throwable) { }
                 api = t
                 loaded = key
                 t
@@ -132,21 +139,40 @@ object OcrEngine {
         synchronized(lock) { releaseLocked() }
     }
 
+    /** A read that runs longer than this is cancelled: a slow read of a noisy picture must never block the next sentences. */
+    private const val MAX_READ_MS = 3000L
+    private val watchdog = Executors.newSingleThreadScheduledExecutor { r ->
+        val t = Thread(r, "ocr-watchdog")
+        t.isDaemon = true
+        t
+    }
+
     /** (text, mean confidence 0..100) or null when the engine is unavailable. */
     fun recognize(ctx: Context, list: List<String>, bmp: Bitmap): Pair<String, Int>? {
         if (!ensure(ctx, list)) return null            // a download is never done while holding the lock
         synchronized(lock) {
             val t = get(ctx, list) ?: return null
             lastUse = System.currentTimeMillis()
-            return try {
+            val cancelled = AtomicBoolean(false)
+            val stopper = try {
+                watchdog.schedule(Runnable {
+                    cancelled.set(true)
+                    try { m("stop").invoke(t) } catch (e: Throwable) { }
+                }, MAX_READ_MS, TimeUnit.MILLISECONDS)
+            } catch (e: Throwable) { null }
+            try {
                 m("setImage", Bitmap::class.java).invoke(t, bmp)
                 val txt = m("getUTF8Text").invoke(t) as? String ?: ""
                 val conf = m("meanConfidence").invoke(t) as? Int ?: 0
                 m("clear").invoke(t)
-                Pair(txt.trim(), conf)
+                if (cancelled.get()) { releaseLocked(); return null }      // cancelled read: start again from a fresh engine
+                return Pair(txt.trim(), conf)
             } catch (e: Throwable) {
                 status = "ocr error: " + e.javaClass.simpleName
-                null
+                if (cancelled.get()) releaseLocked()
+                return null
+            } finally {
+                stopper?.cancel(false)
             }
         }
     }
@@ -307,6 +333,257 @@ object OcrPrep {
             out = big
         }
         return out
+    }
+
+    // ---------------------------------------------------------------- subtitles with an outline (the usual TV subtitle)
+
+    /** Smallest value in a (2r+1) x (2r+1) window around every pixel. */
+    private fun minFilter(src: IntArray, w: Int, h: Int, r: Int): IntArray {
+        val tmp = IntArray(w * h)
+        val out = IntArray(w * h)
+        for (y in 0 until h) {
+            val o = y * w
+            for (x in 0 until w) {
+                val a = maxOf(0, x - r)
+                val b = minOf(w - 1, x + r)
+                var mn = 255
+                for (i in a..b) { val v = src[o + i]; if (v < mn) mn = v }
+                tmp[o + x] = mn
+            }
+        }
+        for (y in 0 until h) {
+            val a = maxOf(0, y - r)
+            val b = minOf(h - 1, y + r)
+            for (x in 0 until w) {
+                var mn = 255
+                for (j in a..b) { val v = tmp[j * w + x]; if (v < mn) mn = v }
+                out[y * w + x] = mn
+            }
+        }
+        return out
+    }
+
+    /**
+     * Keeps only the pieces of [text] that look like letters of one or two lines: a plausible size, sitting on the same
+     * lines. Video noise, bright patches and edges of the picture are dropped. Null when nothing like text remains.
+     */
+    private fun keepTextShapes(text: BooleanArray, w: Int, h: Int): BooleanArray? {
+        val n = w * h
+        val maxC = 1500
+        val lab = IntArray(n)
+        val stack = IntArray(n)
+        val minX = IntArray(maxC + 1)
+        val maxX = IntArray(maxC + 1)
+        val minY = IntArray(maxC + 1)
+        val maxY = IntArray(maxC + 1)
+        val area = IntArray(maxC + 1)
+        var cnt = 0
+        for (i in 0 until n) {
+            if (!text[i] || lab[i] != 0) continue
+            cnt++
+            if (cnt > maxC) return null                 // thousands of specks: noise, not text
+            var sp = 0
+            stack[sp++] = i
+            lab[i] = cnt
+            var x0 = w
+            var x1 = 0
+            var y0 = h
+            var y1 = 0
+            var a = 0
+            while (sp > 0) {
+                val p = stack[--sp]
+                val py = p / w
+                val px = p - py * w
+                a++
+                if (px < x0) x0 = px
+                if (px > x1) x1 = px
+                if (py < y0) y0 = py
+                if (py > y1) y1 = py
+                for (dy in -1..1) {
+                    val ny = py + dy
+                    if (ny < 0 || ny >= h) continue
+                    for (dx in -1..1) {
+                        val nx = px + dx
+                        if (nx < 0 || nx >= w) continue
+                        val q = ny * w + nx
+                        if (text[q] && lab[q] == 0) { lab[q] = cnt; stack[sp++] = q }
+                    }
+                }
+            }
+            minX[cnt] = x0; maxX[cnt] = x1; minY[cnt] = y0; maxY[cnt] = y1; area[cnt] = a
+        }
+        if (cnt == 0) return null
+        val ok = BooleanArray(cnt + 1)
+        val hs = IntArray(cnt)
+        var nc = 0
+        var total = 0
+        for (c in 1..cnt) {
+            total += area[c]
+            val bh = maxY[c] - minY[c] + 1
+            val bw = maxX[c] - minX[c] + 1
+            if (area[c] < 10 || bh < 8 || bh >= h - 1 || bw * 2 > w) continue
+            if (area[c] * 10 > bw * bh * 9 && bw > 3 * bh) continue        // a solid bar, not a letter
+            ok[c] = true
+            hs[nc++] = bh
+        }
+        if (nc < 3) return null
+        java.util.Arrays.sort(hs, 0, nc)
+        val ref = hs[(nc * 3) / 4]                                          // typical letter height
+        val tall = (1..cnt).filter { ok[it] && (maxY[it] - minY[it] + 1) * 10 >= ref * 6 }.sortedBy { minY[it] }
+        if (tall.size < 3) return null
+        val ly0 = ArrayList<Int>()
+        val ly1 = ArrayList<Int>()
+        for (c in tall) {
+            if (ly0.isNotEmpty() && minY[c] <= ly1[ly1.size - 1] + ref * 3 / 10) {
+                if (maxY[c] > ly1[ly1.size - 1]) ly1[ly1.size - 1] = maxY[c]
+            } else { ly0.add(minY[c]); ly1.add(maxY[c]) }
+        }
+        val ext = ref * 35 / 100
+        val keep = BooleanArray(cnt + 1)
+        var kept = 0
+        var kc = 0
+        for (c in 1..cnt) {
+            if (!ok[c]) continue
+            if ((maxY[c] - minY[c] + 1) * 10 > ref * 18) continue
+            val cy2 = minY[c] + maxY[c]
+            var inLine = false
+            for (k in ly0.indices) if (cy2 >= 2 * (ly0[k] - ext) && cy2 <= 2 * (ly1[k] + ext)) { inLine = true; break }
+            if (inLine) { keep[c] = true; kept += area[c]; kc++ }
+        }
+        if (kc < 3 || kept * 100 < total * 35) return null
+        val out = BooleanArray(n)
+        for (i in 0 until n) { val l = lab[i]; if (l > 0 && keep[l]) out[i] = true }
+        return out
+    }
+
+    /**
+     * Subtitle text the way TV channels draw it: bright letters with a dark edge (or, with [darkText], dark letters with a
+     * light edge). Only bright pixels that touch a clearly darker neighbour count, so the video behind the subtitle
+     * (faces, lights, walls) is ignored and the picture sent to the OCR contains just the letters, black on white. A box
+     * with no subtitle gives null, and then no OCR work is done at all.
+     */
+    fun outline(g: Gray, darkText: Boolean): Bitmap? {
+        val w = g.w
+        val h = g.h
+        val n = w * h
+        if (w < 40 || h < 16) return null
+        val x = IntArray(n)
+        val src = g.px
+        if (darkText) { for (i in 0 until n) x[i] = 255 - src[i] } else System.arraycopy(src, 0, x, 0, n)
+        val r = minOf(6, maxOf(3, Math.round(h / 45f)))
+        val mn = minFilter(x, w, h, r)
+        val fill = BooleanArray(n)
+        var cnt = 0
+        for (i in 0 until n) if (x[i] >= 165 && x[i] - mn[i] >= 90) { fill[i] = true; cnt++ }
+        val frac = cnt.toFloat() / n
+        if (frac < 0.003f || frac > 0.30f) return null
+        val m = keepTextShapes(fill, w, h) ?: return null
+        var x0 = w
+        var x1 = -1
+        var y0 = h
+        var y1 = -1
+        for (y in 0 until h) for (xx in 0 until w) if (m[y * w + xx]) {
+            if (xx < x0) x0 = xx
+            if (xx > x1) x1 = xx
+            if (y < y0) y0 = y
+            if (y > y1) y1 = y
+        }
+        if (x1 < 0) return null
+        val cw = x1 - x0 + 1
+        val ch = y1 - y0 + 1
+        if (cw < 16 || ch < 8) return null
+        val pad = 8
+        val ow = cw + pad * 2
+        val oh = ch + pad * 2
+        val px = IntArray(ow * oh)
+        java.util.Arrays.fill(px, -1)                       // white
+        for (y in y0..y1) for (xx in x0..x1) {
+            var near = false
+            for (dy in -1..1) {
+                val ny = y + dy
+                if (ny < 0 || ny >= h) continue
+                for (dx in -1..1) {
+                    val nx = xx + dx
+                    if (nx < 0 || nx >= w) continue
+                    if (m[ny * w + nx]) { near = true; break }
+                }
+                if (near) break
+            }
+            if (near) {
+                val v = 255 - x[y * w + xx].coerceIn(0, 255)        // letters dark, their edge light: smooth like a scan
+                px[(y - y0 + pad) * ow + (xx - x0 + pad)] = (0xFF shl 24) or (v shl 16) or (v shl 8) or v
+            }
+        }
+        var out = Bitmap.createBitmap(ow, oh, Bitmap.Config.ARGB_8888)
+        out.setPixels(px, 0, ow, 0, 0, ow, oh)
+        if (ch < 28) {                                      // very small text reads badly: enlarge it
+            val big = Bitmap.createScaledBitmap(out, out.width * 2, out.height * 2, true)
+            out.recycle()
+            out = big
+        }
+        return out
+    }
+
+    private val EDGE_PUNCT = ".,!?'’\"-–—:;()…¿¡“”«»"
+    private val LATIN_VOWELS = "aeiouyàáâãäåæèéêëìíîïòóôõöøùúûüýœăąęėįőűāēīōū"
+    private val CYR_VOWELS = "аеиоуяюэыіјєёїѝ"
+
+    /**
+     * Is this really text of the given script (Latin, Cyrillic ...) and not a noise read? Tesseract reports a "confidence"
+     * of about 60 even for rubbish, so the words themselves are checked: mostly letters of the right script, words that
+     * have vowels, no letter/digit mixes, no capitals inside a word, no stray punctuation.
+     */
+    fun plausible(text: String, script: String): Boolean {
+        var flat = 0
+        var letters = 0
+        var right = 0
+        var odd = 0
+        for (ch in text) {
+            if (ch.isWhitespace()) continue
+            flat++
+            if (ch.isLetter()) {
+                letters++
+                if (Character.UnicodeScript.of(ch.code).name.equals(script, ignoreCase = true)) right++
+            } else if (!ch.isDigit() && EDGE_PUNCT.indexOf(ch) < 0) odd++
+        }
+        if (letters < 2 || letters * 10 < flat * 7 || right * 10 < letters * 9 || odd * 100 > flat * 8) return false
+        val check = script == "Latin" || script == "Cyrillic"
+        val vowels = if (script == "Cyrillic") CYR_VOWELS else LATIN_VOWELS
+        var total = 0
+        var bad = 0
+        var hasWord = !check
+        for (tok in text.split(Regex("\\s+"))) {
+            if (tok.isEmpty()) continue
+            val core = tok.trim { EDGE_PUNCT.indexOf(it) >= 0 }
+            if (core.isEmpty()) {
+                if (tok == "-" || tok == "–" || tok == "—") continue
+                total++; bad++
+                continue
+            }
+            var nl = 0
+            for (ch in core) if (ch.isLetter()) nl++
+            if (nl < 2) continue
+            total++
+            val low = core.lowercase()
+            var hasV = false
+            for (ch in low) if (vowels.indexOf(ch) >= 0) { hasV = true; break }
+            if (hasV) hasWord = true
+            var isBad = check && !hasV && low.length >= 3
+            var apos = 0
+            for (i in 0 until core.length) {
+                val ch = core[i]
+                if (ch.isDigit()) isBad = true
+                if (i > 0 && i < core.length - 1 && core[i - 1].isLetter() && core[i + 1].isLetter()) {
+                    if (ch == '-' || ch == '–' || ch == '—' || ch == '.' || ch == ',') isBad = true
+                    if (ch == '\'' || ch == '’') apos++
+                }
+                if (i > 0 && ch.isUpperCase() && core[i - 1].isLetter() && core[i - 1].isLowerCase()) isBad = true
+            }
+            if (apos >= 2) isBad = true
+            if (isBad) bad++
+        }
+        if (!hasWord || total == 0) return false
+        return bad * 3 <= total
     }
 
     /** Compatibility: gray + binarize in one step. */
