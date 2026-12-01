@@ -170,7 +170,7 @@ object Translator {
 
     // ------------------------------------------------------------------ choosing / racing the services
 
-    private class Provider(val name: String, startMs: Double, val run: (String, String?) -> TrResult?) {
+    private class Provider(val name: String, startMs: Double, val needsSl: Boolean, val run: (String, String?) -> TrResult?) {
         @Volatile var failUntil = 0L
         @Volatile var fails = 0
         @Volatile var ema = startMs
@@ -179,13 +179,63 @@ object Translator {
         @Volatile var err = ""
     }
 
+    private fun unescape(h: String): String =
+        h.replace("&amp;", "&").replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&#39;", "'")
+
+    private val RESULT = Regex("class=\"result-container\">(.*?)</div>", RegexOption.DOT_MATCHES_ALL)
+
+    private fun googleMobile(text: String, sl: String?): TrResult? {
+        val s = sl ?: throw java.io.IOException("needs source")
+        val html = http("https://translate.google.com/m?sl=" + s + "&tl=ar&hl=ar&q=" + enc(text))
+        val m = RESULT.find(html) ?: throw java.io.IOException("no result")
+        val tr = unescape(m.groupValues[1]).trim()
+        if (tr.isEmpty()) return null
+        return TrResult(tr, s)
+    }
+
+    private val yaUcid = java.util.UUID.randomUUID().toString().replace("-", "")
+
+    private fun yandex(text: String, sl: String?): TrResult? {
+        val s = sl ?: throw java.io.IOException("needs source")
+        val o = JSONObject(http("https://translate.yandex.net/api/v1/tr.json/translate?id=" + yaUcid + "-0-0&srv=android&lang=" + s + "-ar&text=" + enc(text)))
+        val arr = o.optJSONArray("text") ?: return null
+        if (arr.length() == 0) return null
+        val tr = arr.optString(0, "")
+        if (tr.isEmpty()) return null
+        return TrResult(tr.trim(), s)
+    }
+
+    private fun libre(host: String, text: String, sl: String?): TrResult? {
+        val body = JSONObject().put("q", text).put("source", sl ?: "auto").put("target", "ar").put("format", "text").toString()
+        val o = JSONObject(http("https://" + host + "/translate", "POST", body, mapOf("Content-Type" to "application/json")))
+        val tr = o.optString("translatedText", "")
+        if (tr.isEmpty()) return null
+        val det = o.optJSONObject("detectedLanguage")?.optString("language", "") ?: ""
+        return TrResult(tr.trim(), if (det.isNotEmpty()) det else (sl ?: ""))
+    }
+
+    private fun simply(host: String, text: String, sl: String?): TrResult? {
+        val o = JSONObject(http("https://" + host + "/api/translate/?engine=google&from=" + (sl ?: "auto") + "&to=ar&text=" + enc(text)))
+        var tr = o.optString("translated_text", "")
+        if (tr.isEmpty()) tr = o.optString("translated-text", "")
+        if (tr.isEmpty()) return null
+        val det = o.optString("source_language", "")
+        return TrResult(tr.trim(), if (det.isNotEmpty()) det else (sl ?: ""))
+    }
+
     private val providers = listOf(
-        Provider("google", 500.0) { t, s -> google(t, s) },
-        Provider("microsoft", 650.0) { t, s -> microsoft(t, s) },
-        Provider("google2", 750.0) { t, s -> google2(t, s) },
-        Provider("lingva", 950.0) { t, s -> lingva("lingva.ml", t, s) },
-        Provider("lingva2", 1000.0) { t, s -> lingva("lingva.garudalinux.org", t, s) },
-        Provider("mymemory", 1200.0) { t, s -> mymemory(t, s) }
+        Provider("google", 500.0, false) { t, s -> google(t, s) },
+        Provider("microsoft", 650.0, false) { t, s -> microsoft(t, s) },
+        Provider("google2", 750.0, false) { t, s -> google2(t, s) },
+        Provider("yandex", 800.0, true) { t, s -> yandex(t, s) },
+        Provider("google-mobile", 900.0, true) { t, s -> googleMobile(t, s) },
+        Provider("lingva", 950.0, false) { t, s -> lingva("lingva.ml", t, s) },
+        Provider("lingva2", 1000.0, false) { t, s -> lingva("lingva.garudalinux.org", t, s) },
+        Provider("lingva3", 1050.0, false) { t, s -> lingva("translate.plausibility.cloud", t, s) },
+        Provider("simply", 1100.0, false) { t, s -> simply("simplytranslate.org", t, s) },
+        Provider("libre", 1200.0, false) { t, s -> libre("translate.argosopentech.com", t, s) },
+        Provider("libre2", 1300.0, false) { t, s -> libre("translate.terraprint.co", t, s) },
+        Provider("mymemory", 1400.0, false) { t, s -> mymemory(t, s) }
     )
 
     private fun runProvider(p: Provider, text: String, sl: String?): TrResult? {
@@ -208,11 +258,12 @@ object Translator {
         }
     }
 
-    private fun candidates(): List<Provider> {
+    private fun candidates(sl: String?): List<Provider> {
         val now = SystemClock.elapsedRealtime()
-        val healthy = providers.filter { it.failUntil <= now }.sortedBy { it.ema }
-        val cooling = providers.filter { it.failUntil > now }.sortedBy { it.failUntil }
-        return (healthy + cooling).take(4)
+        val usable = providers.filter { sl != null || !it.needsSl }
+        val healthy = usable.filter { it.failUntil <= now }.sortedBy { it.ema }
+        val cooling = usable.filter { it.failUntil > now }.sortedBy { it.failUntil }
+        return (healthy + cooling).take(6)
     }
 
     /**
@@ -222,7 +273,7 @@ object Translator {
     fun translate(text: String, sl: String?): TrResult? {
         synchronized(cache) { val c = cache[text]; if (c != null) return c }
         if (arabicRatio(text) > 0.6f) return TrResult("", "ar")
-        val cands = candidates()
+        val cands = candidates(sl)
         if (cands.isEmpty()) return null
         val cs = ExecutorCompletionService<TrResult?>(pool)
         var idx = 0
@@ -264,7 +315,7 @@ object Translator {
 
     /** Keeps the fastest service's connection warm. */
     fun ping() {
-        val p = candidates().firstOrNull() ?: return
+        val p = candidates("en").firstOrNull() ?: return
         runProvider(p, "ok", "en")
     }
 
@@ -679,6 +730,9 @@ class PosterView(context: Context) : View(context) {
     }
 }
 
+/** One picture of the box waiting to be read. [g] lets the OCR side retry with another way of separating text from background. */
+class OcrJob(val bmp: Bitmap, val g: OcrPrep.Gray, val mode: Int)
+
 /**
  * Screen translation to Arabic for any app.
  * 1) Text elements inside the user's box are read through accessibility (cheap, most apps).
@@ -742,6 +796,19 @@ class ScreenTranslator(private val svc: KeyService) {
     private val previewHide = Runnable { remove(previewView) }
     private var lastStyleKey = ""
     @Volatile private var emptyStreak = 0
+    @Volatile private var capBusy = false
+    private val ocrQueue = java.util.concurrent.LinkedBlockingDeque<OcrJob>()
+    private val ocrRunning = java.util.concurrent.atomic.AtomicBoolean(false)
+    private var lastQueuedSig: ByteArray? = null
+    private var lastQueuedW = 0
+    private var lastQueuedH = 0
+    private var capExec: ExecutorService? = null
+    @Volatile private var stCaptures = 0
+    @Volatile private var stOcr = 0
+    @Volatile private var stSame = 0
+    @Volatile private var stDropped = 0
+    @Volatile private var stRejected = 0
+    @Volatile private var stOcrMs = 0L
     private var lastNodeCheck = 0L
     private var stickyMode = 0
     /** The sentence is hidden when it has not been seen for a moment; seeing it again refreshes the timer. */
@@ -810,6 +877,7 @@ class ScreenTranslator(private val svc: KeyService) {
             worker = Handler(t.looper)
             exec = Executors.newFixedThreadPool(3)
             movieExec = Executors.newSingleThreadExecutor()
+            capExec = Executors.newSingleThreadExecutor()
             ocrExec = Executors.newSingleThreadExecutor { r ->
                 val th = Thread(r, "trans-ocr")
                 th.priority = Thread.NORM_PRIORITY - 1
@@ -874,6 +942,9 @@ class ScreenTranslator(private val svc: KeyService) {
         ui.removeCallbacks(hideRun)
         ocrExec?.shutdownNow()
         ocrExec = null
+        capExec?.shutdownNow()
+        capExec = null
+        while (true) { val j = ocrQueue.pollFirst() ?: break; j.bmp.recycle() }
         scanPending = false
         lastText = ""
         shownText = ""
@@ -1098,7 +1169,7 @@ class ScreenTranslator(private val svc: KeyService) {
         if (!running || placing) return
         val m = svc.mode
         if (m == "full" || m == "standby" || m == "prompt") return
-        if (ocrMode && ocrBusy) return
+        if (ocrMode && capBusy) return
         val now = SystemClock.elapsedRealtime()
         var text = ""
         if (!ocrMode || now - lastNodeCheck > 3000L) {
@@ -1212,17 +1283,96 @@ class ScreenTranslator(private val svc: KeyService) {
         }
     }
 
+    /**
+     * Capture side: takes the picture of the box, finds out whether the TEXT in it changed (not the video behind it) and,
+     * if so, puts it in a small queue. Capturing never waits for the OCR, so every different sentence gets read.
+     */
     private fun ocrOnce() {
-        if (ocrBusy) return
-        val ox = ocrExec ?: return
-        ocrBusy = true
-        ox.execute {
+        if (capBusy) return
+        val cx = capExec ?: return
+        capBusy = true
+        cx.execute {
             capture(null) { frame ->
                 if (frame == null) {
-                    ocrBusy = false          // a refused screenshot is not "no text"
+                    capBusy = false          // a refused screenshot is not "no text"
                 } else {
-                    try { processFrame(frame) } catch (e: Throwable) { } finally { frame.recycle(); ocrBusy = false }
+                    try { queueFrame(frame) } catch (e: Throwable) { } finally { frame.recycle(); capBusy = false }
                 }
+            }
+        }
+    }
+
+    private fun queueFrame(frame: Bitmap) {
+        stCaptures++
+        val g = OcrPrep.gray(frame, boxFor(frame))
+        if (g == null) { onText(""); return }
+        var cand: Bitmap? = null
+        var used = 0
+        for (k in 0..2) {
+            val m = (stickyMode + k) % 3
+            val b = OcrPrep.binarize(g, m)
+            if (b != null) { cand = b; used = m; break }
+        }
+        if (cand == null) {
+            lastQueuedSig = null
+            onText("")                      // nothing that looks like text in the box
+            return
+        }
+        val sig = OcrPrep.maskSig(cand)
+        val prev = lastQueuedSig
+        val sameShape = lastQueuedW > 0 && Math.abs(cand.width - lastQueuedW) * 4 <= maxOf(cand.width, lastQueuedW) && Math.abs(cand.height - lastQueuedH) * 4 <= maxOf(cand.height, lastQueuedH)
+        if (prev != null && sameShape && OcrPrep.maskDiff(sig, prev) <= 22) {
+            cand.recycle()
+            stSame++
+            onText(lastOcrText)             // the same words are still there: no OCR work
+            return
+        }
+        lastQueuedSig = sig
+        lastQueuedW = cand.width
+        lastQueuedH = cand.height
+        while (ocrQueue.size >= 3) {
+            val old = ocrQueue.pollFirst() ?: break
+            old.bmp.recycle()
+            stDropped++
+        }
+        ocrQueue.addLast(OcrJob(cand, g, used))
+        if (ocrRunning.compareAndSet(false, true)) {
+            try { ocrExec?.execute { drainOcr() } } catch (e: Exception) { ocrRunning.set(false) }
+        }
+    }
+
+    /** OCR side: reads the queued pictures one by one, in order. */
+    private fun drainOcr() {
+        try {
+            while (true) {
+                val job = ocrQueue.pollFirst() ?: break
+                val t0 = SystemClock.elapsedRealtime()
+                var best = readWith(job.bmp, false)
+                var usedMode = job.mode
+                if (best.isEmpty()) {
+                    for (k in 1..2) {
+                        val m = (job.mode + k) % 3
+                        val b = OcrPrep.binarize(job.g, m) ?: continue
+                        best = readWith(b, false)
+                        b.recycle()
+                        if (best.isNotEmpty()) { usedMode = m; break }
+                    }
+                }
+                if (best.isEmpty()) best = readWith(job.bmp, true)
+                job.bmp.recycle()
+                val dt = SystemClock.elapsedRealtime() - t0
+                lastOcrMs = dt
+                stOcr++
+                stOcrMs += dt
+                if (best.isNotEmpty()) stickyMode = usedMode
+                lastOcrText = best
+                onText(best)
+            }
+        } catch (e: Throwable) {
+        } finally {
+            ocrRunning.set(false)
+            if (!ocrQueue.isEmpty() && ocrRunning.compareAndSet(false, true)) {
+                try { ocrExec?.execute { drainOcr() } } catch (e: Exception) { ocrRunning.set(false) }
             }
         }
     }
@@ -1256,36 +1406,6 @@ class ScreenTranslator(private val svc: KeyService) {
         return ""
     }
 
-    private fun processFrame(frame: Bitmap) {
-        val box = boxFor(frame)
-        val sig = OcrPrep.sig(frame, box)
-        val prev = lastSig
-        if (prev != null && OcrPrep.diff(sig, prev) <= 5) {
-            onText(lastOcrText)          // same picture: reuse, no OCR work
-            return
-        }
-        lastSig = sig
-        val t0 = SystemClock.elapsedRealtime()
-        // the way the text is separated from the background that worked last time goes first
-        val g = OcrPrep.gray(frame, box)
-        val order = intArrayOf(stickyMode, (stickyMode + 1) % 3, (stickyMode + 2) % 3)
-        val bmps = ArrayList<Bitmap>()
-        var best = ""
-        if (g != null) {
-            for (m in order) {
-                val b = OcrPrep.binarize(g, m) ?: continue
-                bmps.add(b)
-                best = readWith(b, false)
-                if (best.isNotEmpty()) { stickyMode = m; break }
-            }
-            if (best.isEmpty() && bmps.isNotEmpty()) best = readWith(bmps[0], true)
-        }
-        for (b in bmps) b.recycle()
-        lastOcrMs = SystemClock.elapsedRealtime() - t0
-        lastOcrText = best
-        onText(best)
-    }
-
     // ---- translate
 
     private val tLock = Any()
@@ -1303,7 +1423,7 @@ class ScreenTranslator(private val svc: KeyService) {
         val text = text0.replace('\n', ' ').replace(Regex("\\s+"), " ").trim()
         if (text.length < 2) return
         val ex = exec ?: return
-        if (lastRejected.isNotEmpty() && sameText(text, lastRejected)) return   // that language is not selected
+        if (lastRejected.isNotEmpty() && text == lastRejected) return            // that language is not selected
         if (inFlight.get() >= 4) { lastText = ""; return }                      // overloaded: the next read tries again
         val my = synchronized(tLock) { seqCounter++; seqCounter }
         inFlight.incrementAndGet()
@@ -1316,10 +1436,12 @@ class ScreenTranslator(private val svc: KeyService) {
                     lastText = ""                         // every service failed: try again on the next read
                 } else if (my > shownSeq) {
                     val fromService = LangDetect.canonical(res.src, langMask)
-                    val allowed = explicit != null || fromService != null || (det.code != null && det.score >= 3)
+                    val shortLine = text.split(' ').size <= 3
+                    val allowed = explicit != null || fromService != null || (det.code != null && det.score >= 3) || (shortLine && curLang != null)
                     shownSeq = my
                     if (!allowed) {
                         lastRejected = text                // a language that was not selected: nothing is translated
+                        stRejected++
                     } else {
                         lastRejected = ""
                         val lang = explicit ?: fromService ?: det.code
@@ -1362,6 +1484,7 @@ class ScreenTranslator(private val svc: KeyService) {
         val r = Rect(rect[0], rect[1], rect[2], rect[3])
         val nodes = try { RegionText.read(svc, r) } catch (e: Exception) { "" }
         sb.append(" | languages: ").append(LangDetect.CODES.filterIndexed { i, _ -> ((langMask shr i) and 1) == 1 }.joinToString(",")).append(" current=").append(curLang ?: "-")
+        sb.append(" | stats: captures=").append(stCaptures).append(" ocr=").append(stOcr).append(" avgOcrMs=").append(if (stOcr > 0) stOcrMs / stOcr else 0L).append(" sameText=").append(stSame).append(" dropped=").append(stDropped).append(" rejected(lang)=").append(stRejected)
         sb.append(" | translation sources: ").append(Translator.status()).append(" | live test: ").append(Translator.selfTest())
         sb.append(" | text elements: ").append(if (nodes.isEmpty()) "none" else nodes.take(100).replace('\n', ' '))
         if (Build.VERSION.SDK_INT < 30) return sb.append(" | screenshot: needs Android 11+").toString()

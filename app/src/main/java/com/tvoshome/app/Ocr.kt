@@ -315,6 +315,37 @@ object OcrPrep {
         return binarize(g, mode)
     }
 
+    /** 48x12 grid of how much of each cell is text: tells whether the TEXT in the box changed (not the video behind it). */
+    fun maskSig(b: Bitmap): ByteArray {
+        val w = b.width
+        val h = b.height
+        val px = IntArray(w * h)
+        b.getPixels(px, 0, w, 0, 0, w, h)
+        val out = ByteArray(48 * 12)
+        for (gy in 0 until 12) {
+            val y0 = gy * h / 12
+            val y1 = maxOf(y0 + 1, (gy + 1) * h / 12)
+            for (gx in 0 until 48) {
+                val x0 = gx * w / 48
+                val x1 = maxOf(x0 + 1, (gx + 1) * w / 48)
+                var black = 0
+                var all = 0
+                for (y in y0 until minOf(y1, h)) for (x in x0 until minOf(x1, w)) {
+                    all++
+                    if ((px[y * w + x] and 0xFF) < 128) black++
+                }
+                out[gy * 48 + gx] = (if (all == 0) 0 else black * 255 / all).toByte()
+            }
+        }
+        return out
+    }
+
+    fun maskDiff(a: ByteArray, b: ByteArray): Int {
+        var s = 0
+        for (i in a.indices) s += Math.abs((a[i].toInt() and 0xFF) - (b[i].toInt() and 0xFF))
+        return s / a.size
+    }
+
     /** Drops lines that are mostly noise. */
     fun clean(raw: String): String {
         val sb = StringBuilder()
