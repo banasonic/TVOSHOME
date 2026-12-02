@@ -79,6 +79,41 @@ object LangDetect {
 
     fun accepts(src: String, mask: Int): Boolean = canonical(src, mask) != null
 
+    /**
+     * How strongly the text points to a language that is NOT selected (0 = no evidence). Used to refuse such text at once,
+     * before any translation service is asked. Serbian / Croatian / Bosnian count as one group.
+     */
+    fun disabledScore(text: String, mask: Int): Int {
+        var letters = 0
+        var cyr = 0
+        for (ch in text) if (ch.isLetter()) { letters++; if (ch.code in 0x0400..0x04FF) cyr++ }
+        if (letters < 3) return 0
+        val cyrMode = cyr * 2 > letters
+        val groupOn = ((mask shr SR) and 1) == 1 || ((mask shr HR) and 1) == 1 || ((mask shr BS) and 1) == 1
+        val lower = text.lowercase()
+        val words = lower.split(SPLIT).filter { it.isNotEmpty() }
+        var best = 0
+        for (i in CODES.indices) {
+            if (((mask shr i) and 1) == 1) continue
+            if (cyrMode && i != SR && i != BG) continue
+            if (!cyrMode && i == BG) continue
+            if (groupOn && (i == SR || i == HR || i == BS)) continue
+            var sc = 0
+            for (wd in words) {
+                if (wd in STOP[i]) sc += 1
+                if (wd in SPEC[i]) sc += 2
+            }
+            val lt = LETTERS[i]
+            if (lt.isNotEmpty()) {
+                var lc = 0
+                for (ch in lower) if (lt.indexOf(ch) >= 0) lc++
+                sc += minOf(lc, 4) * 2
+            }
+            if (sc > best) best = sc
+        }
+        return best
+    }
+
     fun detect(text: String, mask: Int, current: String?): String? = detectScored(text, mask, current).code
 
     /** Language among the selected ones, with how much evidence supports it (0 = none). */

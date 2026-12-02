@@ -360,7 +360,8 @@ object RegionText {
                 val has = b.width() > 0 && b.height() > 0
                 if (has && !Rect.intersects(b, region)) { FreqScan.free(n); continue }
                 val t = n.text ?: n.contentDescription
-                if (t != null && t.length >= 2 && has) {
+                val shown = try { n.isVisibleToUser } catch (e: Exception) { true }       // hidden / faded-out elements keep their text
+                if (t != null && t.length >= 2 && has && shown) {
                     val ir = Rect(b)
                     if (ir.intersect(region)) {
                         val ia = ir.width().toLong() * ir.height()
@@ -1176,7 +1177,10 @@ class ScreenTranslator(private val svc: KeyService) {
             lastNodeCheck = now
             text = try { RegionText.read(svc, Rect(rect[0], rect[1], rect[2], rect[3])) } catch (e: Exception) { "" }
         }
-        if (text.length >= 2 && text.count { it.isLetter() } >= 2) {
+        // text of the screen's own elements that was refused (a language that is not selected) must not block reading the picture
+        val refused = text.isNotEmpty() && lastRejected.isNotEmpty() &&
+            text.replace('\n', ' ').replace(Regex("\\s+"), " ").trim() == lastRejected
+        if (!refused && text.length >= 2 && text.count { it.isLetter() } >= 2) {
             ocrMode = false
             onText(text)
             return
@@ -1434,14 +1438,22 @@ class ScreenTranslator(private val svc: KeyService) {
         ex.execute {
             try {
                 val det = LangDetect.detectScored(text, langMask, curLang)
+                val dis = LangDetect.disabledScore(text, langMask)
                 val explicit: String? = if (det.code != null && det.score >= 4) det.code else null
-                val res = try { Translator.translate(text, explicit) } catch (e: Exception) { null }
-                if (res == null) {
+                // clearly a language that is not selected (English with English switched off ...): refused at once, no service is asked
+                val res = if (dis >= 2 && dis > det.score) null else try { Translator.translate(text, explicit) } catch (e: Exception) { null }
+                if (dis >= 2 && dis > det.score) {
+                    if (my > shownSeq) shownSeq = my
+                    lastRejected = text
+                    stRejected++
+                } else if (res == null) {
                     lastText = ""                         // every service failed: try again on the next read
                 } else if (my > shownSeq) {
                     val fromService = LangDetect.canonical(res.src, langMask)
                     val shortLine = text.split(' ').size <= 3
-                    val allowed = explicit != null || fromService != null || (det.code != null && det.score >= 3) || (shortLine && curLang != null)
+                    val src = res.src.lowercase()
+                    val srcOther = src.isNotEmpty() && src != "und" && src != "auto" && fromService == null      // the service names a language that is not selected
+                    val allowed = explicit != null || fromService != null || (det.code != null && det.score >= 3) || (shortLine && curLang != null && !srcOther)
                     shownSeq = my
                     if (!allowed) {
                         lastRejected = text                // a language that was not selected: nothing is translated
@@ -1506,8 +1518,13 @@ class ScreenTranslator(private val svc: KeyService) {
             val bmps = ArrayList<Bitmap>()
             val gg = OcrPrep.gray(f, box)
             if (gg != null) {
-                OcrPrep.outline(gg, false)?.let { bmps.add(it) }
-                OcrPrep.outline(gg, true)?.let { bmps.add(it) }
+                val tc = SystemClock.elapsedRealtime()
+                val o1 = OcrPrep.outline(gg, false)
+                val o2 = if (o1 == null) OcrPrep.outline(gg, true) else null
+                sb.append(" | letter-cutter ").append(SystemClock.elapsedRealtime() - tc).append("ms: ")
+                    .append(if (o1 != null) "light letters " + o1.width + "x" + o1.height else if (o2 != null) "dark letters " + o2.width + "x" + o2.height else "no subtitle letters")
+                if (o1 != null) bmps.add(o1)
+                if (o2 != null) bmps.add(o2)
             }
             if (bmps.isEmpty()) for (mode in 0..2) { val b = OcrPrep.prepare(f, box, mode); if (b != null) bmps.add(b) }
             if (bmps.isEmpty()) sb.append(" | no text-like pixels in the box")
@@ -1522,7 +1539,7 @@ class ScreenTranslator(private val svc: KeyService) {
                     ms += SystemClock.elapsedRealtime() - t0
                     if (res == null) { failed = true; break }
                     val c = OcrPrep.clean(res.first)
-                    if (res.second > bestConf && c.isNotEmpty()) { bestConf = res.second; bestTxt = c }
+                    if (res.second > bestConf && c.isNotEmpty()) { bestConf = res.second; bestTxt = c + (if (OcrPrep.plausible(c, pf)) "" else " [rejected: not plausible]") }
                 }
                 sb.append(" | ").append(pf).append(": ")
                 if (failed) sb.append(OcrEngine.status) else sb.append(ms).append("ms conf=").append(bestConf).append(" ").append(bestTxt.take(80).replace('\n', ' '))

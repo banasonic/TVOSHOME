@@ -140,7 +140,7 @@ object OcrEngine {
     }
 
     /** A read that runs longer than this is cancelled: a slow read of a noisy picture must never block the next sentences. */
-    private const val MAX_READ_MS = 3000L
+    private const val MAX_READ_MS = 8000L
     private val watchdog = Executors.newSingleThreadScheduledExecutor { r ->
         val t = Thread(r, "ocr-watchdog")
         t.isDaemon = true
@@ -165,7 +165,7 @@ object OcrEngine {
                 val txt = m("getUTF8Text").invoke(t) as? String ?: ""
                 val conf = m("meanConfidence").invoke(t) as? Int ?: 0
                 m("clear").invoke(t)
-                if (cancelled.get()) { releaseLocked(); return null }      // cancelled read: start again from a fresh engine
+                if (cancelled.get()) { status = "ocr timeout (>8s)"; releaseLocked(); return null }      // cancelled read: start again from a fresh engine
                 return Pair(txt.trim(), conf)
             } catch (e: Throwable) {
                 status = "ocr error: " + e.javaClass.simpleName
