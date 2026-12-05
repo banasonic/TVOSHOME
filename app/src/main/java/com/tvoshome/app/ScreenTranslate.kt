@@ -1403,18 +1403,11 @@ class ScreenTranslator(private val svc: KeyService) {
     private val sticky: String get() = mru[0]
     private var lastAltAt = 0L
 
-    private fun readWith(bmp: Bitmap, allowAlt: Boolean): String {
-        val script = mru[0]
-        val r = OcrEngine.recognize(ctx, OcrEngine.files(script), bmp) ?: return ""
-        val c = OcrPrep.clean(r.first)
-        if (r.second >= 50 && c.length >= 3 && OcrPrep.plausible(c, script, false) && (r.second >= 65 || OcrPrep.plausible(c, script))) return c
-        if (!allowAlt) return ""
-        // something that looks like text but was read badly = probably another script: try the others soon
-        var letters = 0
-        for (ch in r.first) if (ch.isLetter()) letters++
-        val now = SystemClock.elapsedRealtime()
-        if (now - lastAltAt < (if (letters >= 4) 1500L else 6000L)) return ""
-        lastAltAt = now
+    private var altFails = 0
+
+    /** Other scripts with Tesseract (slow, so only when really needed). */
+    private fun readAlt(bmp: Bitmap): String {
+        lastAltAt = SystemClock.elapsedRealtime()
         for (i in 1 until mru.size) {
             val p = mru[i]
             val a = OcrEngine.recognize(ctx, OcrEngine.files(p), bmp) ?: continue
@@ -1427,6 +1420,32 @@ class ScreenTranslator(private val svc: KeyService) {
             }
         }
         return ""
+    }
+
+    private fun readWith(bmp: Bitmap, allowAlt: Boolean): String {
+        val script = mru[0]
+        if (script == "Latin" && MlKitOcr.available) {
+            // fast reader: a fraction of a second instead of 20-40 s
+            val t = MlKitOcr.read(bmp)
+            if (t != null) {
+                val c = OcrPrep.clean(t)
+                if (c.length >= 3 && OcrPrep.plausible(c, "Latin", false)) { altFails = 0; return c }
+                altFails++
+                // text that is not Latin (Cyrillic ...) reads as nothing: only then, and rarely, the slow reader tries the other scripts
+                if (allowAlt && altFails >= 2 && mru.size > 1 && SystemClock.elapsedRealtime() - lastAltAt >= 15000L) return readAlt(bmp)
+                return ""
+            }
+        }
+        val r = OcrEngine.recognize(ctx, OcrEngine.files(script), bmp) ?: return ""
+        val c = OcrPrep.clean(r.first)
+        if (r.second >= 50 && c.length >= 3 && OcrPrep.plausible(c, script, false) && (r.second >= 65 || OcrPrep.plausible(c, script))) return c
+        if (!allowAlt) return ""
+        // something that looks like text but was read badly = probably another script: try the others soon
+        var letters = 0
+        for (ch in r.first) if (ch.isLetter()) letters++
+        val now = SystemClock.elapsedRealtime()
+        if (now - lastAltAt < (if (letters >= 4) 1500L else 6000L)) return ""
+        return readAlt(bmp)
     }
 
     // ---- translate
@@ -1544,7 +1563,23 @@ class ScreenTranslator(private val svc: KeyService) {
             }
             if (bmps.isEmpty()) for (mode in 0..2) { val b = OcrPrep.prepare(f, box, mode); if (b != null) bmps.add(b) }
             if (bmps.isEmpty()) sb.append(" | no text-like pixels in the box")
-            for (pf in mru.toList()) {
+            var mlDone = false
+            if (MlKitOcr.available && bmps.isNotEmpty()) {
+                var msK = 0L
+                var txtK = ""
+                var failK = false
+                for (b in bmps) {
+                    val t0 = SystemClock.elapsedRealtime()
+                    val t = MlKitOcr.read(b)
+                    msK += SystemClock.elapsedRealtime() - t0
+                    if (t == null) { failK = true; break }
+                    val c = OcrPrep.clean(t)
+                    if (c.length > txtK.length) txtK = c
+                }
+                sb.append(" | ML Kit (fast reader): ")
+                if (failK) sb.append(MlKitOcr.status) else { sb.append(msK).append("ms ").append(txtK.take(80).replace('\n', ' ')); mlDone = true }
+            } else sb.append(" | ML Kit: ").append(if (MlKitOcr.available) "no letters to read" else "NOT in this build (Tesseract only: slow)")
+            if (!mlDone) for (pf in mru.toList()) {
                 var bestConf = -1
                 var bestTxt = ""
                 var ms = 0L

@@ -50,6 +50,15 @@ val ocrCandidates = listOf(
 val ocrDep = ocrCandidates.firstOrNull { urlExists(it.second) }
 println("OCR dependency: " + (ocrDep?.first ?: "NONE (OCR disabled in this build)"))
 
+// Fast OCR reader for Latin text (Google ML Kit, bundled model): optional, Tesseract stays as the fallback.
+val mlkitCandidates = listOf(
+    "com.google.mlkit:text-recognition:16.0.1" to "https://maven.google.com/com/google/mlkit/text-recognition/16.0.1/text-recognition-16.0.1.pom",
+    "com.google.mlkit:text-recognition:16.0.1" to "https://dl.google.com/dl/android/maven2/com/google/mlkit/text-recognition/16.0.1/text-recognition-16.0.1.pom",
+    "com.google.mlkit:text-recognition:16.0.0" to "https://maven.google.com/com/google/mlkit/text-recognition/16.0.0/text-recognition-16.0.0.pom"
+)
+val mlkitDep = mlkitCandidates.firstOrNull { urlExists(it.second) }
+println("ML Kit dependency: " + (mlkitDep?.first ?: "NONE (Tesseract only)"))
+
 // Offline speech recognition (Vosk): same idea, optional.
 val voskCandidates = listOf(
     "com.alphacephei:vosk-android:0.3.47" to central + "com/alphacephei/vosk-android/0.3.47/vosk-android-0.3.47.pom",
@@ -65,6 +74,7 @@ dependencies {
     implementation("androidx.core:core-ktx:1.13.1")
     implementation("androidx.webkit:webkit:1.11.0")
     if (ocrDep != null) implementation(ocrDep.first)
+    if (mlkitDep != null) implementation(mlkitDep.first)
     if (voskDep != null && jnaOk) {
         implementation(voskDep.first) { exclude(group = "net.java.dev.jna", module = "jna") }
         implementation("net.java.dev.jna:jna:5.13.0@aar")

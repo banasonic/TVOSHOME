@@ -113,10 +113,8 @@ object OcrEngine {
                 null
             } else {
                 try { m("setPageSegMode", Integer.TYPE).invoke(t, 6) } catch (e: Throwable) { }
-                // the picture is already black text on white: skipping the extra "inverted" pass saves time, and symbols that
-                // never occur in subtitles are forbidden so noise is not turned into |, ~, [ ] ...
+                // the picture is already black text on white: skipping the extra "inverted" pass saves time
                 try { m("setVariable", String::class.java, String::class.java).invoke(t, "tessedit_do_invert", "0") } catch (e: Throwable) { }
-                try { m("setVariable", String::class.java, String::class.java).invoke(t, "tessedit_char_blacklist", "|~`@#^*_=<>{}[]\\") } catch (e: Throwable) { }
                 api = t
                 loaded = key
                 t
@@ -173,6 +171,61 @@ object OcrEngine {
                 return null
             } finally {
                 stopper?.cancel(false)
+            }
+        }
+    }
+}
+
+/**
+ * Fast reader for Latin text (Google ML Kit, bundled model, works offline). Tesseract needs 20-40 s per subtitle on a weak TV
+ * box; this needs a fraction of a second. Used through reflection, so a build without the library simply keeps Tesseract.
+ */
+object MlKitOcr {
+    @Volatile var status = ""
+    @Volatile private var broken = false
+    private var fails = 0
+    private var client: Any? = null
+    private val lock = Any()
+
+    private val present: Boolean by lazy {
+        try {
+            Class.forName("com.google.mlkit.vision.text.TextRecognition")
+            Class.forName("com.google.mlkit.vision.text.latin.TextRecognizerOptions")
+            Class.forName("com.google.android.gms.tasks.Tasks")
+            true
+        } catch (e: Throwable) { false }
+    }
+
+    val available: Boolean get() = present && !broken
+
+    /** The text of the picture ("" = nothing found) or null when the reader is not usable (then Tesseract is used). */
+    fun read(bmp: Bitmap): String? {
+        if (!available) return null
+        synchronized(lock) {
+            try {
+                var c = client
+                if (c == null) {
+                    val opts = Class.forName("com.google.mlkit.vision.text.latin.TextRecognizerOptions").getField("DEFAULT_OPTIONS").get(null)
+                    val ifc = Class.forName("com.google.mlkit.vision.text.TextRecognizerOptionsInterface")
+                    c = Class.forName("com.google.mlkit.vision.text.TextRecognition").getMethod("getClient", ifc).invoke(null, opts)
+                    client = c
+                }
+                val inCls = Class.forName("com.google.mlkit.vision.common.InputImage")
+                val img = inCls.getMethod("fromBitmap", Bitmap::class.java, Integer.TYPE).invoke(null, bmp, 0)
+                val task = Class.forName("com.google.mlkit.vision.text.TextRecognizer").getMethod("process", inCls).invoke(c, img)
+                val res = Class.forName("com.google.android.gms.tasks.Tasks")
+                    .getMethod("await", Class.forName("com.google.android.gms.tasks.Task"), java.lang.Long.TYPE, TimeUnit::class.java)
+                    .invoke(null, task, 10L, TimeUnit.SECONDS)
+                val txt = Class.forName("com.google.mlkit.vision.text.Text").getMethod("getText").invoke(res) as? String ?: ""
+                fails = 0
+                status = "ML Kit ok"
+                return txt.trim()
+            } catch (e: Throwable) {
+                val cause = if (e is java.lang.reflect.InvocationTargetException) (e.targetException ?: e) else e
+                status = "ML Kit error: " + cause.javaClass.simpleName + " " + (cause.message ?: "").take(60)
+                fails++
+                if (fails >= 3) broken = true          // unusable on this device: Tesseract is used from now on
+                return null
             }
         }
     }
@@ -451,6 +504,14 @@ object OcrPrep {
             if (inLine) { keep[c] = true; kept += area[c]; kc++ }
         }
         if (kc < 3 || kept * 100 < total * 35) return null
+        // small marks that sit on a text line: dots of i / j, carons and accents (š ž č ć ë ç), commas, full stops
+        for (c in 1..cnt) {
+            if (keep[c]) continue
+            val bh = maxY[c] - minY[c] + 1
+            if (area[c] < 3 || bh * 10 >= ref * 6 || bh >= h - 1) continue
+            val cy2 = minY[c] + maxY[c]
+            for (k in ly0.indices) if (cy2 >= 2 * (ly0[k] - ext) && cy2 <= 2 * (ly1[k] + ext)) { keep[c] = true; break }
+        }
         val out = BooleanArray(n)
         for (i in 0 until n) { val l = lab[i]; if (l > 0 && keep[l]) out[i] = true }
         return out
