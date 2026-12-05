@@ -533,7 +533,7 @@ object OcrPrep {
      * of about 60 even for rubbish, so the words themselves are checked: mostly letters of the right script, words that
      * have vowels, no letter/digit mixes, no capitals inside a word, no stray punctuation.
      */
-    fun plausible(text: String, script: String): Boolean {
+    fun plausible(text: String, script: String, strict: Boolean = true): Boolean {
         var flat = 0
         var letters = 0
         var right = 0
@@ -583,6 +583,7 @@ object OcrPrep {
             if (isBad) bad++
         }
         if (!hasWord || total == 0) return false
+        if (!strict) return true                    // lenient: real words, whatever the small reading mistakes
         return bad * 3 <= total
     }
 

@@ -803,6 +803,8 @@ class ScreenTranslator(private val svc: KeyService) {
     private var lastQueuedSig: ByteArray? = null
     private var lastQueuedW = 0
     private var lastQueuedH = 0
+    private var retryCount = 0
+    private var lastRetryAt = 0L
     private var capExec: ExecutorService? = null
     @Volatile private var stCaptures = 0
     @Volatile private var stOcr = 0
@@ -825,7 +827,7 @@ class ScreenTranslator(private val svc: KeyService) {
     @Volatile private var ocrMode = false
     @Volatile private var lastOcrMs = 0L
     private var lastSig: IntArray? = null
-    private var lastOcrText = ""
+    @Volatile private var lastOcrText = ""
 
     private val pollRun = object : Runnable {
         override fun run() {
@@ -1153,7 +1155,7 @@ class ScreenTranslator(private val svc: KeyService) {
         // Screenshots may not come closer than ~333 ms (Android refuses them), so ~380 ms is the fastest loop.
         val now0 = SystemClock.elapsedRealtime()
         val since = now0 - lastScan
-        val wait: Long = if (ocrMode) maxOf(0L, (if (emptyStreak < 12) 380L else 600L) - since)
+        val wait: Long = if (ocrMode) maxOf(0L, (if (ocrRunning.get()) 700L else if (emptyStreak < 12) 380L else 600L) - since)
         else maxOf(0L, maxOf(500L, lastDur * 3L) - since)
         w.postDelayed({
             scanPending = false
@@ -1327,16 +1329,28 @@ class ScreenTranslator(private val svc: KeyService) {
         val sig = OcrPrep.maskSig(cand)
         val prev = lastQueuedSig
         val sameShape = lastQueuedW > 0 && Math.abs(cand.width - lastQueuedW) * 4 <= maxOf(cand.width, lastQueuedW) && Math.abs(cand.height - lastQueuedH) * 4 <= maxOf(cand.height, lastQueuedH)
-        if (prev != null && sameShape && OcrPrep.maskDiff(sig, prev) <= 22) {
-            cand.recycle()
-            stSame++
-            onText(lastOcrText)             // the same words are still there: no OCR work
-            return
+        val same = prev != null && sameShape && OcrPrep.maskDiff(sig, prev) <= 22
+        if (same) {
+            // the same letters are still there. If their first read FAILED (nothing came out of it) they are read again,
+            // otherwise that sentence would stay untranslated for as long as it is on the screen.
+            val nowQ = SystemClock.elapsedRealtime()
+            val retry = lastOcrText.isEmpty() && !ocrRunning.get() && ocrQueue.isEmpty() && retryCount < 3 && nowQ - lastRetryAt >= 1000L
+            if (!retry) {
+                cand.recycle()
+                stSame++
+                onText(lastOcrText)             // the same words are still there: no OCR work
+                return
+            }
+            retryCount++
+            lastRetryAt = nowQ
+        } else {
+            retryCount = 0
+            lastQueuedSig = sig
+            lastQueuedW = cand.width
+            lastQueuedH = cand.height
         }
-        lastQueuedSig = sig
-        lastQueuedW = cand.width
-        lastQueuedH = cand.height
-        while (ocrQueue.size >= 3) {
+        // only the newest letters matter: a sentence read after it was replaced would only delay the current one
+        while (ocrQueue.size >= 2) {
             val old = ocrQueue.pollFirst() ?: break
             old.bmp.recycle()
             stDropped++
@@ -1351,7 +1365,8 @@ class ScreenTranslator(private val svc: KeyService) {
     private fun drainOcr() {
         try {
             while (true) {
-                val job = ocrQueue.pollFirst() ?: break
+                val job = ocrQueue.pollLast() ?: break          // the newest sentence first; older ones are already gone from the screen
+                while (true) { val old = ocrQueue.pollFirst() ?: break; old.bmp.recycle(); stDropped++ }
                 val t0 = SystemClock.elapsedRealtime()
                 var best = readWith(job.bmp, true)
                 var usedMode = job.mode
@@ -1392,7 +1407,7 @@ class ScreenTranslator(private val svc: KeyService) {
         val script = mru[0]
         val r = OcrEngine.recognize(ctx, OcrEngine.files(script), bmp) ?: return ""
         val c = OcrPrep.clean(r.first)
-        if (r.second >= 55 && c.length >= 3 && OcrPrep.plausible(c, script)) return c
+        if (r.second >= 50 && c.length >= 3 && OcrPrep.plausible(c, script, false) && (r.second >= 65 || OcrPrep.plausible(c, script))) return c
         if (!allowAlt) return ""
         // something that looks like text but was read badly = probably another script: try the others soon
         var letters = 0
@@ -1439,10 +1454,11 @@ class ScreenTranslator(private val svc: KeyService) {
             try {
                 val det = LangDetect.detectScored(text, langMask, curLang)
                 val dis = LangDetect.disabledScore(text, langMask)
-                val explicit: String? = if (det.code != null && det.score >= 4) det.code else null
+                val explicit: String? = if (det.code != null && det.score >= 4 && det.score > dis) det.code else null
                 // clearly a language that is not selected (English with English switched off ...): refused at once, no service is asked
-                val res = if (dis >= 2 && dis > det.score) null else try { Translator.translate(text, explicit) } catch (e: Exception) { null }
-                if (dis >= 2 && dis > det.score) {
+                val offLang = dis >= 3 && dis > det.score
+                val res = if (offLang) null else try { Translator.translate(text, explicit) } catch (e: Exception) { null }
+                if (offLang) {
                     if (my > shownSeq) shownSeq = my
                     lastRejected = text
                     stRejected++
@@ -1452,8 +1468,8 @@ class ScreenTranslator(private val svc: KeyService) {
                     val fromService = LangDetect.canonical(res.src, langMask)
                     val shortLine = text.split(' ').size <= 3
                     val src = res.src.lowercase()
-                    val srcOther = src.isNotEmpty() && src != "und" && src != "auto" && fromService == null      // the service names a language that is not selected
-                    val allowed = explicit != null || fromService != null || (det.code != null && det.score >= 3) || (shortLine && curLang != null && !srcOther)
+                    val srcOff = LangDetect.isListedOff(src, langMask)      // the service names a language of the list that is switched off
+                    val allowed = explicit != null || fromService != null || (det.code != null && det.score >= 2 && det.score > dis) || (curLang != null && !srcOff && dis < 2 && (shortLine || det.score >= 1))
                     shownSeq = my
                     if (!allowed) {
                         lastRejected = text                // a language that was not selected: nothing is translated

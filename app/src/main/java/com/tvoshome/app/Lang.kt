@@ -73,8 +73,18 @@ object LangDetect {
         if (src.isEmpty()) return null
         val s = src.lowercase().substringBefore('-')
         if (isEnabled(s, mask)) return s
-        if (s in CLUSTER) for (c in arrayOf("sr", "hr", "bs")) if (isEnabled(c, mask)) return c
+        if (s in CLUSTER || s in NEIGHBOURS) for (c in arrayOf("sr", "hr", "bs")) if (isEnabled(c, mask)) return c
         return null
+    }
+
+    /** Languages a translation service often names for Serbian / Croatian / Bosnian text with a few reading mistakes. */
+    private val NEIGHBOURS = setOf("sl", "mk", "cs", "sk")
+
+    /** True when [src] is one of the languages of the Settings list that is switched OFF (English with English off ...). */
+    fun isListedOff(src: String, mask: Int): Boolean {
+        if (src.isEmpty()) return false
+        val s = src.lowercase().substringBefore('-')
+        return CODES.indexOf(s) >= 0 && canonical(src, mask) == null
     }
 
     fun accepts(src: String, mask: Int): Boolean = canonical(src, mask) != null
